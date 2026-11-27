@@ -7,17 +7,19 @@ Usage:
   build-ffmpeg-android.sh --source-dir PATH [options]
 
 Options:
-  --source-dir PATH         Clean FFmpeg source directory to copy into the build workspace.
+  --source-dir PATH         FFmpeg source directory for out-of-tree build.
   --ndk PATH                Android NDK path (default: $ANDROID_NDK_HOME).
-  --api LEVEL               Android API level (default: 24).
+  --api LEVEL               Android API level (default: 33).
   --abi ABI                 Android ABI (default: arm64-v8a).
-  --work-dir PATH           Build workspace (default: fast WSL native disk if on /mnt/, or ./work).
-  --output PATH             Installation output (default: ./output).
+  --config PATH             Component configuration file (default: ./ffmpeg-components-android.conf).
+  --extra-configure-flags F Additional configure flags.
+  --work-dir PATH           Build workspace (default: ./work/android).
+  --output PATH             Installation output (default: ./output/android).
   --symbols-file PATH       File containing symbols called by libcamera-engine.so (strips unused functions).
   --jobs N                  Parallel make jobs (default: nproc).
   -h, --help                Show this help.
 
-The script copies the source into the workspace and never modifies
+The script performs an out-of-tree build and never modifies
 an input source directory or performs Git checkout/reset operations.
 USAGE
 }
@@ -25,10 +27,12 @@ USAGE
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SOURCE_DIR=${SOURCE_DIR:-}
 NDK=${ANDROID_NDK_HOME:-}
-API_LEVEL=24
+API_LEVEL=33
 ABI=arm64-v8a
 WORK_DIR=${WORK_DIR:-}
-OUTPUT_DIR="$SCRIPT_DIR/output"
+OUTPUT_DIR="$SCRIPT_DIR/output/android"
+CONFIG_FILE=${CONFIG_FILE:-"$SCRIPT_DIR/ffmpeg-components-android.conf"}
+EXTRA_CONFIGURE_FLAGS_CLI=${EXTRA_CONFIGURE_FLAGS_CLI:-}
 SYMBOLS_FILE=${SYMBOLS_FILE:-}
 JOBS=$(nproc)
 
@@ -48,6 +52,14 @@ while (($#)); do
             ;;
         --abi)
             ABI=$2
+            shift 2
+            ;;
+        --config)
+            CONFIG_FILE=$2
+            shift 2
+            ;;
+        --extra-configure-flags)
+            EXTRA_CONFIGURE_FLAGS_CLI="$2"
             shift 2
             ;;
         --work-dir)
@@ -100,17 +112,15 @@ esac
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || fail "jobs must be a positive integer"
 
 if [[ -z "$WORK_DIR" ]]; then
-    if [[ "$SCRIPT_DIR" =~ ^/mnt/ ]]; then
-        WORK_DIR="${HOME}/.cache/ffmpeg-android-build/work"
-    else
-        WORK_DIR="$SCRIPT_DIR/work"
-    fi
+    WORK_DIR="$SCRIPT_DIR/work/android"
 fi
 
 if [[ -n "$SYMBOLS_FILE" ]]; then
     [[ -f "$SYMBOLS_FILE" ]] || fail "Specified --symbols-file not found: $SYMBOLS_FILE"
     SYMBOLS_FILE=$(cd "$(dirname "$SYMBOLS_FILE")" && pwd)/$(basename "$SYMBOLS_FILE")
 fi
+
+[[ -f "$CONFIG_FILE" ]] || fail "Component configuration file not found: $CONFIG_FILE"
 
 HOST_TAG=linux-x86_64
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG"
@@ -143,38 +153,115 @@ done
 mkdir -p "$WORK_DIR" "$OUTPUT_DIR"
 WORK_DIR=$(cd "$WORK_DIR" && pwd)
 OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
-BUILD_SOURCE="$WORK_DIR/source"
 BUILD_DIR="$WORK_DIR/build"
 LOG_FILE="$WORK_DIR/build.log"
-rm -rf "$BUILD_SOURCE" "$BUILD_DIR"
-mkdir -p "$BUILD_SOURCE" "$BUILD_DIR" "$BUILD_DIR/empty-pkg-config"
+rm -rf "$BUILD_DIR"
+mkdir -p "$BUILD_DIR" "$BUILD_DIR/empty-pkg-config"
+
+INSTALL_WRAPPER="$BUILD_DIR/install-wrapper.sh"
+cat > "$INSTALL_WRAPPER" <<'EOF'
+#!/usr/bin/env bash
+set -e
+
+mode=""
+is_dir=0
+args=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -m)
+            mode="$2"
+            shift 2
+            ;;
+        -d)
+            is_dir=1
+            shift
+            ;;
+        -c)
+            shift
+            ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ $is_dir -eq 1 ]]; then
+    if [[ ${#args[@]} -gt 0 ]]; then
+        mkdir -p "${args[@]}"
+        if [[ -n "$mode" ]]; then
+            chmod "$mode" "${args[@]}" 2>/dev/null || true
+        fi
+    fi
+    exit 0
+fi
+
+if [[ ${#args[@]} -ge 2 ]]; then
+    dest="${args[-1]}"
+    unset "args[${#args[@]}-1]"
+    sources=("${args[@]}")
+
+    cp -f "${sources[@]}" "$dest"
+
+    if [[ -n "$mode" ]]; then
+        if [[ -d "$dest" ]]; then
+            for src in "${sources[@]}"; do
+                chmod "$mode" "$dest/$(basename "$src")" 2>/dev/null || true
+            done
+        else
+            chmod "$mode" "$dest" 2>/dev/null || true
+        fi
+    fi
+fi
+EOF
+chmod +x "$INSTALL_WRAPPER"
 
 [[ -d "$SOURCE_DIR" ]] || fail "Source directory does not exist: $SOURCE_DIR"
 SOURCE_DIR=$(cd "$SOURCE_DIR" && pwd)
-cp -a "$SOURCE_DIR"/. "$BUILD_SOURCE"/
 
-[[ -f "$BUILD_SOURCE/configure" ]] || fail "Source does not contain FFmpeg configure: $BUILD_SOURCE"
+[[ -f "$SOURCE_DIR/configure" ]] || fail "Source does not contain FFmpeg configure: $SOURCE_DIR"
 
 exec > >(tee "$LOG_FILE") 2>&1
 
 echo "FFmpeg Android build"
-echo "source: $BUILD_SOURCE"
+echo "source: $SOURCE_DIR"
 echo "ndk: $NDK"
 echo "abi: $ABI"
 echo "api: $API_LEVEL"
 echo "work-dir: $WORK_DIR"
+echo "build-dir: $BUILD_DIR"
 echo "output: $OUTPUT_DIR"
 echo "symbols-file: ${SYMBOLS_FILE:-none (full export)}"
+echo "config-file: $CONFIG_FILE"
 echo "jobs: $JOBS"
 
-cd "$BUILD_SOURCE"
+cd "$BUILD_DIR"
 
 # Add toolchain bin to PATH so configure can find tools by name without embedding
 # local machine or user directory paths into FFMPEG_CONFIGURATION / avcodec_configuration()
 export PATH="$BIN:$PATH"
 
+COMPONENT_FLAGS=()
+echo "Loading component configuration from: $CONFIG_FILE"
+# shellcheck source=/dev/null
+source "$CONFIG_FILE"
+for enc in "${ENCODERS[@]:-}"; do [[ -n "$enc" ]] && COMPONENT_FLAGS+=("--enable-encoder=$enc"); done
+for dec in "${DECODERS[@]:-}"; do [[ -n "$dec" ]] && COMPONENT_FLAGS+=("--enable-decoder=$dec"); done
+for dmx in "${DEMUXERS[@]:-}"; do [[ -n "$dmx" ]] && COMPONENT_FLAGS+=("--enable-demuxer=$dmx"); done
+for mux in "${MUXERS[@]:-}"; do [[ -n "$mux" ]] && COMPONENT_FLAGS+=("--enable-muxer=$mux"); done
+for psr in "${PARSERS[@]:-}"; do [[ -n "$psr" ]] && COMPONENT_FLAGS+=("--enable-parser=$psr"); done
+for bsf in "${BSFS[@]:-}"; do [[ -n "$bsf" ]] && COMPONENT_FLAGS+=("--enable-bsf=$bsf"); done
+for proto in "${PROTOCOLS[@]:-}"; do [[ -n "$proto" ]] && COMPONENT_FLAGS+=("--enable-protocol=$proto"); done
+for extra in "${EXTRA_CONFIGURE_FLAGS[@]:-}"; do [[ -n "$extra" ]] && COMPONENT_FLAGS+=("$extra"); done
+
+if [[ -n "$EXTRA_CONFIGURE_FLAGS_CLI" ]]; then
+    read -r -a EXTRA_FLAGS_ARR <<< "$EXTRA_CONFIGURE_FLAGS_CLI"
+    COMPONENT_FLAGS+=("${EXTRA_FLAGS_ARR[@]}")
+fi
+
 PKG_CONFIG_LIBDIR="$BUILD_DIR/empty-pkg-config" \
-./configure \
+"$SOURCE_DIR/configure" \
     --prefix=/ \
     --enable-cross-compile \
     --target-os=android \
@@ -197,24 +284,32 @@ PKG_CONFIG_LIBDIR="$BUILD_DIR/empty-pkg-config" \
     --disable-swresample \
     --disable-swscale \
     --disable-avfilter \
-    --enable-bsf=extract_extradata \
-    --enable-parser=hevc \
-    --enable-parser=apv \
-    --enable-protocol=file \
-    --enable-demuxer=hevc \
-    --enable-muxer=mov \
-    --enable-encoder=prores_aw \
-    --enable-vulkan \
-    --enable-encoder=prores_ks_vulkan \
-    --enable-encoder=pcm_f32le \
+    --disable-version-tracking \
     --pkg-config=false \
     --enable-lto \
-    --enable-hardcoded-tables
+    --enable-hardcoded-tables \
+    "${COMPONENT_FLAGS[@]}"
 
 # Assert that no local user or workspace paths leaked into the embedded build configuration
-if grep -qE "(${HOME:-/home/}|/mnt/c/Users|${WORK_DIR}|${NDK})" "$BUILD_SOURCE/config.h"; then
+if grep -qE "(${HOME:-/home/}|/mnt/c/Users|${WORK_DIR}|${NDK})" "$BUILD_DIR/config.h"; then
     fail "FFmpeg config.h leaked local paths into build configuration"
 fi
+
+FFMPEG_CLEAN_VERSION=$(
+    cat "$SOURCE_DIR/RELEASE" 2>/dev/null \
+        || cat "$SOURCE_DIR/VERSION" 2>/dev/null \
+        || (git -C "$SOURCE_DIR" describe --tags --abbrev=0 2>/dev/null | sed 's/^n//') \
+        || echo "9.0"
+)
+
+cat << EOF > "$BUILD_DIR/libavutil/ffversion.h"
+/* Automatically generated by build script, do not manually edit! */
+#ifndef AVUTIL_FFVERSION_H
+#define AVUTIL_FFVERSION_H
+#define FFMPEG_VERSION "$FFMPEG_CLEAN_VERSION"
+#endif /* AVUTIL_FFVERSION_H */
+EOF
+touch "$BUILD_DIR/.version"
 
 make clean
 make -j"$JOBS"
@@ -325,8 +420,18 @@ if [[ -n "$SYMBOLS_FILE" ]]; then
     echo "Symbol verification passed: all requested and internal symbols resolved cleanly."
 fi
 
-make install DESTDIR="$OUTPUT_DIR"
+make install-libs install-headers DESTDIR="$OUTPUT_DIR" INSTALL="$INSTALL_WRAPPER"
 rm -rf "$OUTPUT_DIR/share"
+
+# Make pkg-config files portable and relative (prefix=${pcfiledir}/../..) without leaking local machine paths
+for pc in "$OUTPUT_DIR"/lib/pkgconfig/libav*.pc; do
+    [[ -f "$pc" ]] || continue
+    sed \
+        -e 's|^prefix=.*|prefix=${pcfiledir}/../..|' \
+        -e 's|^libdir=.*|libdir=${prefix}/lib|' \
+        -e 's|^includedir=.*|includedir=${prefix}/include|' \
+        "$pc" > "$pc.tmp" && mv -f "$pc.tmp" "$pc"
+done
 
 shopt -s nullglob
 libraries=("$OUTPUT_DIR"/lib/*.so)
@@ -339,14 +444,14 @@ for library in "${libraries[@]}"; do
 done
 
 cat > "$WORK_DIR/build-metadata.txt" <<META
-source_directory=$BUILD_SOURCE
+source_directory=$SOURCE_DIR
 ndk=$NDK
 abi=$ABI
 api_level=$API_LEVEL
 output=$OUTPUT_DIR
 symbols_file=${SYMBOLS_FILE:-none}
 stripped=$([[ -n "$SYMBOLS_FILE" ]] && echo "yes" || echo "no")
-configure_log=$BUILD_SOURCE/ffbuild/config.log
+configure_log=$BUILD_DIR/ffbuild/config.log
 script=$SCRIPT_DIR/build-ffmpeg-android.sh
 META
 
